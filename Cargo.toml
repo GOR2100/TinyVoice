@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-tinyasr = { git = "https://github.com", branch = "main" }
+tinyasr = { git = "https://github.com/dkaraush/tinyasr", branch = "main" }
 cpal = "0.15"
 tray-icon = "0.19"
 serde = { version = "1.0", features = ["derive"] }
