@@ -5,21 +5,28 @@ mod config;
 use config::Config;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use eframe::egui;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIconBuilder};
-use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HGLOBAL, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-    KEYEVENTF_UNICODE, VK_CONTROL, VK_MENU, VK_SHIFT,
+    KEYEVENTF_UNICODE, VK_CONTROL, VK_MENU, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
     KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
+
+const CF_UNICODETEXT_ID: u32 = 13;
 
 static TARGET_SCAN_CODE: AtomicU32 = AtomicU32::new(0x29);
 static ALLOW_MODIFIERS: AtomicBool = AtomicBool::new(true);
@@ -37,9 +44,10 @@ enum AppState {
 
 struct SharedState {
     config: Config,
-    models: Option<tinyasr::Models>,
+    models: Option<Arc<tinyasr::Models>>,
     model_error: Option<String>,
-    audio_buffer: Vec<f32>,
+    stream_queue: VecDeque<f32>,
+    recording_active: bool,
     current_db: f32,
     app_state: AppState,
     show_settings_window: bool,
@@ -90,9 +98,9 @@ fn play_cue(start: bool, enabled: bool, volume: f32) {
     }
     std::thread::spawn(move || {
         let wav = if start {
-            make_tone_wav(520.0, 780.0, 75, volume)
+            make_tone_wav(520.0, 780.0, 70, volume)
         } else {
-            make_tone_wav(740.0, 460.0, 75, volume)
+            make_tone_wav(740.0, 460.0, 70, volume)
         };
         unsafe {
             let _ = PlaySoundW(
@@ -101,10 +109,9 @@ fn play_cue(start: bool, enabled: bool, volume: f32) {
                 SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
             );
         }
-        std::thread::sleep(Duration::from_millis(120));
+        std::thread::sleep(Duration::from_millis(110));
     });
 }
-
 fn scan_code_label(sc: u32) -> String {
     match sc {
         0x29 => "Ё / `".to_string(),
@@ -126,6 +133,7 @@ fn modifiers_pressed() -> bool {
         shift || ctrl || alt
     }
 }
+
 unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         let kb = *(lparam.0 as *const KBDLLHOOKSTRUCT);
@@ -166,76 +174,98 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
     CallNextHookEx(None, code, wparam, lparam)
 }
 
+// Потоковое распознавание: стартует сразу при нажатии и обрабатывает звук в реальном времени
 fn on_record_start() {
-    let (sound_en, sound_vol) = {
+    let (sound_en, sound_vol, models_opt, lang, beam, typing_cfg) = {
         let mut st = shared().lock().unwrap();
-        st.audio_buffer.clear();
+        st.stream_queue.clear();
+        st.recording_active = true;
         st.app_state = AppState::Recording;
-        (st.config.sound.enabled, st.config.sound.volume)
-    };
-    play_cue(true, sound_en, sound_vol);
-}
-
-fn on_record_stop() {
-    let (sound_en, sound_vol, samples, lang, beam, typing_cfg) = {
-        let mut st = shared().lock().unwrap();
-        st.app_state = AppState::Processing;
-        let buf = std::mem::take(&mut st.audio_buffer);
         (
             st.config.sound.enabled,
             st.config.sound.volume,
-            buf,
+            st.models.clone(),
             st.config.general.language.clone(),
             st.config.general.beam_size,
             st.config.typing.clone(),
         )
     };
-    play_cue(false, sound_en, sound_vol);
+    play_cue(true, sound_en, sound_vol);
 
     std::thread::spawn(move || {
-        if samples.len() >= 2400 {
-            let recognized_text = {
-                let st = shared().lock().unwrap();
-                if let Some(ref models) = st.models {
-                    let opts = tinyasr::Options {
-                        beam,
-                        ..Default::default()
-                    };
-                    if let Ok(mut session) = tinyasr::Session::new(models, &lang, opts) {
-                        let mut words = Vec::new();
-                        for ev in session.push(&samples).into_iter().chain(session.finish()) {
-                            match ev {
-                                tinyasr::Event::Commit(w) => words.extend(w),
-                                tinyasr::Event::Replace(w) => words = w,
-                                _ => {}
-                            }
-                        }
-                        let mut out = String::new();
-                        for (i, w) in words.iter().enumerate() {
-                            if i > 0 && !w.join {
-                                out.push(' ');
-                            }
-                            out.push_str(&w.text);
-                        }
-                        Some(out)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
+        let Some(models) = models_opt else {
+            let mut st = shared().lock().unwrap();
+            st.app_state = AppState::Idle;
+            return;
+        };
+
+        let opts = tinyasr::Options {
+            beam,
+            ..Default::default()
+        };
+        let Ok(mut session) = tinyasr::Session::new(&models, &lang, opts) else {
+            let mut st = shared().lock().unwrap();
+            st.app_state = AppState::Idle;
+            return;
+        };
+
+        let mut words = Vec::new();
+        let mut total_samples = 0usize;
+
+        loop {
+            let (chunk, still_recording) = {
+                let mut st = shared().lock().unwrap();
+                let data: Vec<f32> = st.stream_queue.drain(..).collect();
+                (data, st.recording_active)
             };
 
-            if let Some(text) = recognized_text {
-                let mut trimmed = text.trim().to_string();
-                if !trimmed.is_empty() {
-                    if typing_cfg.strip_trailing_period && trimmed.ends_with('.') {
-                        trimmed.pop();
+            if !chunk.is_empty() {
+                total_samples += chunk.len();
+                for ev in session.push(&chunk) {
+                    match ev {
+                        tinyasr::Event::Commit(w) => words.extend(w),
+                        tinyasr::Event::Replace(w) => words = w,
+                        _ => {}
                     }
-                    if typing_cfg.trailing_space {
-                        trimmed.push(' ');
-                    }
+                }
+            } else if !still_recording {
+                break;
+            } else {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+
+        // Кнопка отпущена — дожимаем хвост фразы (занимает миллисекунды)
+        if total_samples >= 2400 {
+            for ev in session.finish() {
+                match ev {
+                    tinyasr::Event::Commit(w) => words.extend(w),
+                    tinyasr::Event::Replace(w) => words = w,
+                    _ => {}
+                }
+            }
+
+            let mut out = String::new();
+            for (i, w) in words.iter().enumerate() {
+                if i > 0 && !w.join {
+                    out.push(' ');
+                }
+                out.push_str(&w.text);
+            }
+
+            let mut trimmed = out.trim().to_string();
+            if !trimmed.is_empty() {
+                if typing_cfg.strip_trailing_period && trimmed.ends_with('.') {
+                    trimmed.pop();
+                }
+                if typing_cfg.trailing_space {
+                    trimmed.push(' ');
+                }
+
+                if typing_cfg.method == "unicode" {
                     type_unicode_text(&trimmed, typing_cfg.keystroke_delay_ms);
+                } else {
+                    paste_text_instant(&trimmed);
                 }
             }
         }
@@ -245,6 +275,130 @@ fn on_record_stop() {
             st.app_state = AppState::Idle;
         }
     });
+}
+
+fn on_record_stop() {
+    let (sound_en, sound_vol) = {
+        let mut st = shared().lock().unwrap();
+        st.recording_active = false;
+        st.app_state = AppState::Processing;
+        (st.config.sound.enabled, st.config.sound.volume)
+    };
+    play_cue(false, sound_en, sound_vol);
+}
+unsafe fn get_clipboard_text() -> Option<String> {
+    if OpenClipboard(None).is_err() {
+        return None;
+    }
+    let res = (|| {
+        let handle = GetClipboardData(CF_UNICODETEXT_ID).ok()?;
+        let hglobal = HGLOBAL(handle.0);
+        let ptr = GlobalLock(hglobal) as *const u16;
+        if ptr.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(ptr, len);
+        let text = String::from_utf16_lossy(slice);
+        let _ = GlobalUnlock(hglobal);
+        Some(text)
+    })();
+    let _ = CloseClipboard();
+    res
+}
+
+unsafe fn set_clipboard_text(text: &str) -> bool {
+    if OpenClipboard(None).is_err() {
+        return false;
+    }
+    let ok = (|| {
+        let _ = EmptyClipboard();
+        let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes = utf16.len() * 2;
+        let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) else {
+            return false;
+        };
+        let ptr = GlobalLock(hmem) as *mut u16;
+        if ptr.is_null() {
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(utf16.as_ptr(), ptr, utf16.len());
+        let _ = GlobalUnlock(hmem);
+        SetClipboardData(CF_UNICODETEXT_ID, HANDLE(hmem.0)).is_ok()
+    })();
+    let _ = CloseClipboard();
+    ok
+}
+
+// Мгновенная вставка всей фразы целиком через Ctrl+V с восстановлением буфера обмена
+fn paste_text_instant(text: &str) {
+    unsafe {
+        let prev_clip = get_clipboard_text();
+        if !set_clipboard_text(text) {
+            type_unicode_text(text, 0);
+            return;
+        }
+
+        let inputs = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_CONTROL,
+                        wScan: 0,
+                        dwFlags: Default::default(),
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_V,
+                        wScan: 0,
+                        dwFlags: Default::default(),
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_V,
+                        wScan: 0,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_CONTROL,
+                        wScan: 0,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+        ];
+        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+
+        if let Some(old) = prev_clip {
+            std::thread::sleep(Duration::from_millis(120));
+            let _ = set_clipboard_text(&old);
+        }
+    }
 }
 
 fn type_unicode_text(text: &str, delay_ms: u64) {
@@ -284,7 +438,7 @@ fn type_unicode_text(text: &str, delay_ms: u64) {
     }
 }
 
-fn load_tinyasr_models(cfg: &Config) -> Result<tinyasr::Models, String> {
+fn load_tinyasr_models(cfg: &Config) -> Result<Arc<tinyasr::Models>, String> {
     let exe_dir = std::env::current_exe()
         .unwrap_or_default()
         .parent()
@@ -297,7 +451,7 @@ fn load_tinyasr_models(cfg: &Config) -> Result<tinyasr::Models, String> {
     let mut models = tinyasr::Models::load_file(&model_path, &vad_path)
         .map_err(|e| format!("Ошибка загрузки модели ({}): {}", cfg.general.model_path, e))?;
     models.set_threads(cfg.general.threads.max(1));
-    Ok(models)
+    Ok(Arc::new(models))
 }
 
 fn start_audio_capture(device_name: String) -> Option<cpal::Stream> {
@@ -360,12 +514,11 @@ fn start_audio_capture(device_name: String) -> Option<cpal::Stream> {
                 let db = 20.0 * rms.log10();
                 st.current_db = db;
 
-                if st.app_state == AppState::Recording {
+                if st.recording_active {
                     if db < gate_db {
-                        st.audio_buffer
-                            .extend(std::iter::repeat(0.0).take(resampled.len()));
+                        st.stream_queue.extend(std::iter::repeat(0.0).take(resampled.len()));
                     } else {
-                        st.audio_buffer.extend_from_slice(&resampled);
+                        st.stream_queue.extend(resampled);
                     }
                 }
             },
@@ -498,7 +651,8 @@ fn main() {
         config: cfg.clone(),
         models,
         model_error,
-        audio_buffer: Vec::new(),
+        stream_queue: VecDeque::new(),
+        recording_active: false,
         current_db: -85.0,
         app_state: AppState::Idle,
         show_settings_window: false,
